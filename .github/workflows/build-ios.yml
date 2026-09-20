@@ -1,0 +1,64 @@
+name: Build VelaIPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: velaipa-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode
+        run: xcodebuild -version
+      - name: Shared parser tests
+        run: node --test Tests/link-scanner.test.cjs
+      - name: Native ZIP tests
+        run: python3 -m unittest discover -s Tests -p 'test_*.py' -v
+      - name: Select available iPhone simulator
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, os
+          data = json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','-j']))
+          devices = [d for runtime, rows in data['devices'].items() if 'iOS' in runtime for d in rows if d.get('isAvailable') and d['name'].startswith('iPhone')]
+          if not devices: raise SystemExit('No available iPhone simulator')
+          with open(os.environ['GITHUB_ENV'], 'a') as f: f.write('VELA_SIMULATOR=' + devices[0]['udid'] + '\n')
+          PY
+      - name: iOS simulator tests
+        run: |
+          set -o pipefail
+          xcodebuild test -project VelaIPA.xcodeproj -scheme VelaIPA -destination "platform=iOS Simulator,id=$VELA_SIMULATOR" -resultBundlePath build/TestResults.xcresult CODE_SIGNING_ALLOWED=NO | tee simulator-build.log
+      - name: Build unsigned device app
+        run: |
+          set -o pipefail
+          xcodebuild build -project VelaIPA.xcodeproj -scheme VelaIPA -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO | tee device-build.log
+          mkdir -p build/export/Payload
+          cp -R build/device/Build/Products/Release-iphoneos/VelaIPA.app build/export/Payload/
+          cd build/export
+          /usr/bin/zip -qry VelaIPA-v0.1.19-unsigned.ipa Payload
+          shasum -a 256 VelaIPA-v0.1.19-unsigned.ipa > SHA256.txt
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VelaIPA-v0.1.19-unsigned
+          path: |
+            build/export/VelaIPA-v0.1.19-unsigned.ipa
+            build/export/SHA256.txt
+          if-no-files-found: error
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VelaIPA-build-logs
+          path: |
+            *-build.log
+            build/TestResults.xcresult

@@ -1,0 +1,15 @@
+.DS_Store
+.env
+.env.*
+*.ipa
+*.log
+*.xcarchive
+*.xcresult
+*.xcuserstate
+DerivedData/
+build/
+xcuserdata/
+__pycache__/
+*.py[cod]
+site-probe.txt
+*-probe.txt
