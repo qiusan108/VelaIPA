@@ -31,6 +31,18 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     private var finalURL: URL?
     private var redirects = 0
     private var packageHint = false
+    private var ranged = false
+    private var responseKind = "其他内容"
+
+    private enum ProbeFailure: Error { case retryWithoutRange }
+
+    static func classify(_ mime: String) -> String {
+        if mime.contains("html") { return "网页" }
+        if mime.contains("json") { return "JSON" }
+        if mime.contains("xml") || mime.contains("plist") { return "XML/清单" }
+        if mime == "application/octet-stream" { return "二进制流" }
+        return "其他内容"
+    }
     private var packageTotalBytes: Int64?
     private static let limit = 2 * 1024 * 1024
 
@@ -39,12 +51,18 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     }
 
     static func probePackage(_ url: URL, referer: URL?) async throws -> Int64? {
-        let page = try await run(url, referer: referer, forcePackageProbe: true)
+        let page: FetchedPage
+        do {
+            page = try await run(url, referer: referer, forcePackageProbe: true, ranged: true)
+        } catch ProbeFailure.retryWithoutRange {
+            try Task.checkCancellation()
+            page = try await run(url, referer: referer, forcePackageProbe: true)
+        }
         guard page.isPackage else { throw VelaError.message("候选地址没有返回 IPA 文件") }
         return page.totalBytes
     }
 
-    private static func run(_ url: URL, referer: URL?, forcePackageProbe: Bool) async throws -> FetchedPage {
+    private static func run(_ url: URL, referer: URL?, forcePackageProbe: Bool, ranged: Bool = false) async throws -> FetchedPage {
         let cancellation = FetchCancellation()
         return try await withTaskCancellationHandler(operation: {
           try Task.checkCancellation()
@@ -52,6 +70,7 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             let fetch = BoundedFetch()
             fetch.continuation = continuation
             fetch.packageHint = forcePackageProbe
+            fetch.ranged = ranged
             let config = URLSessionConfiguration.ephemeral
             config.httpCookieStorage = .shared
             config.timeoutIntervalForRequest = 20
@@ -61,7 +80,7 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             var request = URLRequest(url: url)
             request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
             request.setValue(URLRules.referer(referer, for: url), forHTTPHeaderField: "Referer")
-            if forcePackageProbe { request.setValue("bytes=0-3", forHTTPHeaderField: "Range") }
+            if ranged { request.setValue("bytes=0-3", forHTTPHeaderField: "Range") }
             let task = fetch.session!.dataTask(with: request)
             cancellation.start(task)
           }
@@ -80,53 +99,56 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             completionHandler(.cancel); finish(.failure(VelaError.message("无法读取服务器响应"))); return
         }
         finalURL = url
+        if ranged && response.statusCode == 416 {
+            completionHandler(.cancel)
+            finish(.failure(ProbeFailure.retryWithoutRange)); return
+        }
         guard (200..<300).contains(response.statusCode) else {
             completionHandler(.cancel)
             finish(.failure(VelaError.message("服务器返回 HTTP \(response.statusCode)，可在网页中完成登录后重试"))); return
         }
-        let name = response.suggestedFilename ?? ""
-        let mime = response.mimeType?.lowercased() ?? ""
-        packageHint = packageHint
-            || name.lowercased().hasSuffix(".ipa")
-            || url.pathExtension.lowercased() == "ipa"
-            || ["application/octet-stream", "application/zip", "application/x-zip-compressed"].contains(mime)
+        // Metadata (including signed plist URLs) can be served as generic binary.
+        // Only explicit package probes require a ZIP header before parsing.
+        responseKind = Self.classify(response.mimeType?.lowercased() ?? "")
         if let contentRange = response.value(forHTTPHeaderField: "Content-Range"),
            let slash = contentRange.lastIndex(of: "/"),
            let total = Int64(contentRange[contentRange.index(after: slash)...]), total > 0 {
             packageTotalBytes = total
-        } else if response.expectedContentLength > 0 {
+        } else if response.statusCode != 206 && response.expectedContentLength > 0 {
             packageTotalBytes = response.expectedContentLength
         }
-        if packageHint {
-            completionHandler(.allow); return
-        }
-        if response.expectedContentLength > Int64(Self.limit) {
-            completionHandler(.cancel)
-            finish(.failure(VelaError.message("页面响应过大，请用网页模式识别下载"))); return
-        }
+        // Check the first bytes before applying the metadata limit to large downloads.
         completionHandler(.allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard continuation != nil else { return }
-        if packageHint {
-            if body.count < 4 { body.append(data.prefix(4 - body.count)) }
-            guard body.count >= 4 else { return }
-            guard body.starts(with: [0x50, 0x4b, 0x03, 0x04]), let url = finalURL else {
-                finish(.failure(VelaError.message("候选地址没有返回有效的 ZIP/IPA 文件头"))); return
-            }
+        guard continuation != nil, let url = finalURL else { return }
+        switch Self.appendChunk(data, to: &body, probe: packageHint) {
+        case .package:
             finish(.success(FetchedPage(url: url, data: Data(), isPackage: true, totalBytes: packageTotalBytes)))
-            return
+        case .invalid:
+            if ranged { finish(.failure(ProbeFailure.retryWithoutRange)) }
+            else { finish(.failure(VelaError.message("安装包地址返回了\(responseKind)，文件头不符合 ZIP/IPA 格式"))) }
+        case .tooLarge:
+            finish(.failure(VelaError.message("页面超过 2 MB，请使用网页模式")))
+        case .pending: break
         }
-        if body.count + data.count > Self.limit {
-            finish(.failure(VelaError.message("页面超过 2 MB，请使用网页模式"))); return
-        }
-        body.append(data)
-        if body.starts(with: [0x50, 0x4b, 0x03, 0x04]), let url = finalURL {
-            finish(.success(FetchedPage(url: url, data: Data(), isPackage: true, totalBytes: packageTotalBytes)))
-        }
+    }
+
+    enum ChunkResult: Equatable { case pending, package, invalid, tooLarge }
+
+    static func appendChunk(_ data: Data, to body: inout Data, probe: Bool) -> ChunkResult {
+        let n = min(data.count, max(0, 4 - body.count))
+        body.append(data.prefix(n))
+        guard body.count >= 4 else { return .pending }
+        if body.starts(with: [0x50, 0x4b, 0x03, 0x04]) { return .package }
+        if probe { return .invalid }
+        guard data.count - n <= limit - body.count else { return .tooLarge }
+        body.append(data.dropFirst(n))
+        return .pending
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { finish(.failure(error)) }
+        else if ranged { finish(.failure(ProbeFailure.retryWithoutRange)) }
         else if packageHint { finish(.failure(VelaError.message("服务器没有返回有效的 IPA 文件内容"))) }
         else if let url = finalURL { finish(.success(FetchedPage(url: url, data: body, isPackage: false))) }
         else { finish(.failure(VelaError.message("服务器没有返回地址"))) }

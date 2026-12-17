@@ -192,17 +192,21 @@ final class AppModel: ObservableObject {
             return
         }
         let packages = parser.manifest(page.data, base: page.url, source: "安装清单", referer: referer ?? page.url)
+        browser.logDiagnostic("resolver-document", url: nil, detail: "bytes=\(page.data.count) packages=\(packages.count)")
         if !packages.isEmpty {
             var verified = 0
             var lastPackageError: Error?
             for package in packages {
                 do {
                     let bytes = try await probePackage(package.url, package.referer)
+                    browser.logDiagnostic("manifest-probe-ok", url: nil, detail: "bytes=\(bytes ?? -1)")
                     var candidate = package
                     candidate.verifiedBytes = bytes
                     add(candidate, token: token)
                     verified += 1
                 } catch {
+                    let reason = (error as? VelaError)?.errorDescription ?? "network code=\((error as NSError).code)"
+                    browser.logDiagnostic("manifest-probe-failed", url: nil, detail: reason)
                     lastPackageError = error
                 }
             }

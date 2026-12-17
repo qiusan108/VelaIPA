@@ -3,6 +3,24 @@ import WebKit
 @testable import VelaIPA
 
 final class CoreTests: XCTestCase {
+    func testBinaryMetadataAndStrictPackageProbes() throws {
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["items": ["sample"]], format: .binary, options: 0)
+        var body = Data()
+        for byte in plist {
+            XCTAssertEqual(BoundedFetch.appendChunk(Data([byte]), to: &body, probe: false), .pending)
+        }
+        XCTAssertEqual(body, plist)
+        body = Data()
+        XCTAssertEqual(BoundedFetch.appendChunk(plist, to: &body, probe: true), .invalid)
+        XCTAssertEqual(body.count, 4)
+        body = Data([0x50])
+        let chunk = Data([0x4b, 3, 4]) + Data(count: 2097153)
+        XCTAssertEqual(BoundedFetch.appendChunk(chunk, to: &body, probe: false), .package)
+        XCTAssertEqual(body.count, 4)
+        body = Data()
+        XCTAssertEqual(BoundedFetch.appendChunk(chunk, to: &body, probe: false), .tooLarge)
+    }
+
     func testRecoveryRetainsHTMLAcrossProfileAndAuxiliaryResponses() {
         var location = BrowserLocation()
         let entry = URL(string: "https://example.test/start?token=a%2Bb")!

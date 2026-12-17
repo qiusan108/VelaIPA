@@ -108,7 +108,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         parts.percentEncodedPath = path
         return parts.string ?? "<invalid-url>"
     }
-    private func logDiagnostic(_ stage: String, url: URL?, detail: String = "") {
+    func logDiagnostic(_ stage: String, url: URL?, detail: String = "") {
         let stamp = ISO8601DateFormatter().string(from: Date())
         let safeURL = url.map(Self.redactedDiagnosticURL) ?? "-"
         let safeDetail = String(detail.replacingOccurrences(of: "\n", with: " ").prefix(240))
