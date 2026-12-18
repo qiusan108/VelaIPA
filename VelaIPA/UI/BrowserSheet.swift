@@ -10,6 +10,8 @@ struct BrowserView: UIViewRepresentable {
 
 struct BrowserSheet: View {
     @ObservedObject var session: BrowserSession
+    @ObservedObject var model: AppModel
+    @State private var showResults = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -66,6 +68,43 @@ struct BrowserSheet: View {
                     session.reloadDistribution(fromEntry: true)
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .sheet(isPresented: $showResults) {
+                NavigationStack {
+                    ScrollView {
+                        LazyVStack(spacing: 14) {
+                            if session.downloading { DownloadPanel(session: session) }
+                            if session.resultCount == 0 {
+                                StatusBanner(text: session.pendingCount > 0 ? session.resolutionStage :
+                                    (session.note.isEmpty ? "尚未发现安装入口，请返回网页点击下载按钮。" : session.note),
+                                    busy: session.pendingCount > 0, found: false)
+                            }
+                            if let invite = model.testFlightInvite { TestFlightCard(invite: invite) }
+                            ForEach(model.candidates) { candidate in
+                                CandidateCard(candidate: candidate, session: session)
+                            }
+                            if !session.failures.isEmpty || session.downloading {
+                                Button("查看下载任务") {
+                                    model.selectedTab = 2
+                                    showResults = false
+                                    model.showBrowser = false
+                                }.buttonStyle(.bordered)
+                            } else if !model.packages.isEmpty {
+                                Button("查看安装包") {
+                                    model.selectedTab = 1
+                                    showResults = false
+                                    model.showBrowser = false
+                                }
+                            }
+                        }.padding()
+                    }
+                    .background(Color(.systemGroupedBackground))
+                    .navigationTitle("识别结果")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("返回网页") { showResults = false } }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showDiagnostics) {
                 DiagnosticsSheet(session: session)
@@ -167,6 +206,10 @@ struct BrowserSheet: View {
 
     private var browserState: (title: String, icon: String, tint: Color) {
         if session.downloading { return ("正在下载并检查安装包", "arrow.down.circle.fill", .blue) }
+        if session.pendingCount > 0 { return (session.resolutionStage, "magnifyingglass", .indigo) }
+        if session.resolutionFailed && session.resultCount == 0 && session.profileURL == nil {
+            return ("未能验证安装包", "exclamationmark.circle.fill", .orange)
+        }
         if session.profileURL != nil && session.awaitingProfileReturn {
             return ("需要在系统中确认描述文件", "gearshape.2.fill", .indigo)
         }
@@ -317,7 +360,7 @@ struct BrowserSheet: View {
                 Spacer()
 
                 Button {
-                    dismiss()
+                    showResults = true
                 } label: {
                     Text("结果 · \(session.resultCount)")
                         .font(.subheadline.weight(.semibold))

@@ -364,6 +364,19 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(model.candidates.first?.verifiedBytes, 136_222_886)
     }
 
+    @MainActor func testDownloadQueueKeepsOrderAndRejectsDuplicates() {
+        let session = BrowserSession()
+        session.downloadName = "busy"
+        let first = Candidate(url: URL(string: "https://example.test/a.ipa")!, source: "test", referer: nil)
+        let second = Candidate(url: URL(string: "https://example.test/b.ipa")!, source: "test", referer: nil)
+        session.start(first)
+        session.start(second)
+        session.start(first)
+        XCTAssertEqual(session.waiting, [first, second])
+        session.discard(first)
+        XCTAssertEqual(session.waiting, [second])
+        XCTAssertFalse(session.containsTask(first))
+    }
     @MainActor func testInstallFetchFailureIsVisibleWithoutSignedURL() async throws {
         let model = AppModel(fetch: { url, _ in
             XCTAssertEqual(url.port, 2000)

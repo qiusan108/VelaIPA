@@ -3,24 +3,38 @@ import SwiftUI
 struct MainView: View {
     @ObservedObject var model: AppModel
 
+    @ObservedObject private var session: BrowserSession
+    init(model: AppModel) {
+        self.model = model
+        self.session = model.browser
+    }
     var body: some View {
         TabView(selection: $model.selectedTab) {
             NavigationStack { DiscoverView(model: model) }
                 .tabItem { Label("识别", systemImage: "link") }
                 .tag(0)
 
+            NavigationStack { TransferView(session: session, model: model) }
+                .tabItem { Label("下载", systemImage: "arrow.down.circle") }
+                .badge(session.waiting.count + session.failures.count + (session.downloading ? 1 : 0))
+                .tag(2)
             NavigationStack { FilesView(model: model) }
                 .tabItem { Label("安装包", systemImage: "shippingbox") }
                 .tag(1)
         }
         .sheet(isPresented: $model.showBrowser) {
-            BrowserSheet(session: model.browser)
+            BrowserSheet(session: model.browser, model: model)
         }
     }
 }
 
 struct DiscoverView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var session: BrowserSession
+    init(model: AppModel) {
+        self.model = model
+        self.session = model.browser
+    }
     @FocusState private var focused: Bool
 
     private var resultCount: Int {
@@ -30,15 +44,13 @@ struct DiscoverView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                DiscoveryHeader()
-
                 inputCard
 
                 if model.busy || model.status != "粘贴分发页或安装链接，开始识别" {
-                    StatusBanner(text: model.status, busy: model.busy)
+                    StatusBanner(text: model.busy && !session.resolutionStage.isEmpty ? session.resolutionStage : model.status, busy: model.busy, found: resultCount > 0)
                 }
 
-                DownloadPanel(session: model.browser)
+                TransferShortcut(session: model.browser, model: model)
 
                 if resultCount > 0 {
                     HStack {
@@ -131,7 +143,7 @@ struct DiscoverView: View {
                 focused = false
                 model.openBrowser()
             } label: {
-                Label("需要操作网页？在内置浏览器中继续", systemImage: "safari")
+                Label("在浏览器中识别", systemImage: "safari")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -151,39 +163,10 @@ struct DiscoverView: View {
     }
 }
 
-private struct DiscoveryHeader: View {
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "shippingbox.and.arrow.backward.fill")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(width: 52, height: 52)
-                .background(
-                    LinearGradient(
-                        colors: [.indigo, .blue],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: RoundedRectangle(cornerRadius: 15)
-                )
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("找到真实安装入口")
-                    .font(.title3.bold())
-                Text("识别 OTA、网页分发与 TestFlight 邀请")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
 struct StatusBanner: View {
     let text: String
     let busy: Bool
+    let found: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -209,13 +192,13 @@ struct StatusBanner: View {
 
     private var tint: Color {
         if busy { return .blue }
-        if text.contains("发现") || text.contains("TestFlight") || text.contains("已保存") { return .green }
+        if found { return .green }
         if text.contains("失败") || text.contains("未") || text.contains("请") { return .orange }
         return .secondary
     }
 
     private var icon: String {
-        if text.contains("发现") || text.contains("TestFlight") || text.contains("已保存") {
+        if found {
             return "checkmark.circle.fill"
         }
         if text.contains("失败") || text.contains("未") || text.contains("请") {
@@ -232,8 +215,8 @@ struct EmptyDiscoveryCard: View {
                 .font(.headline)
 
             DiscoveryStep(number: 1, text: "打开内置浏览器")
-            DiscoveryStep(number: 2, text: "完成网站自己的安装流程")
-            DiscoveryStep(number: 3, text: "VelaIPA 自动捕获新出现的入口")
+            DiscoveryStep(number: 2, text: "点击网页上的下载按钮，无需信任证书")
+            DiscoveryStep(number: 3, text: "点「结果」查看可下载的安装包")
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
@@ -375,10 +358,10 @@ struct CandidateCard: View {
                 Button {
                     session.start(candidate)
                 } label: {
-                    Label("下载 IPA", systemImage: "arrow.down")
+                    Label(session.containsTask(candidate) ? "已在队列" : (session.downloading ? "加入队列" : "下载 IPA"), systemImage: "arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(session.downloading)
+                .disabled(session.containsTask(candidate))
             }
             .font(.subheadline)
             .controlSize(.large)
@@ -406,7 +389,7 @@ struct DownloadPanel: View {
     @ObservedObject var session: BrowserSession
 
     var body: some View {
-        if session.downloading || !session.note.isEmpty {
+        if session.downloading {
             VStack(alignment: .leading, spacing: 10) {
                 if let name = session.downloadName {
                     HStack {
@@ -438,12 +421,12 @@ struct DownloadPanel: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ProgressView()
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(ByteCountFormatter.string(fromByteCount: session.received, countStyle: .file)).font(.caption)
                     }
                 }
 
-                if !session.note.isEmpty {
-                    Text(session.note)
+                if session.checking {
+                    Text("正在核对安装包结构和 SHA-256")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -458,6 +441,20 @@ struct DownloadPanel: View {
 struct FilesView: View {
     @ObservedObject var model: AppModel
     @State private var toDelete: SavedPackage?
+    @State private var query = ""
+    @State private var order = "最新"
+    private var visible: [SavedPackage] {
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.packages.filter { item in
+            key.isEmpty || [item.name, item.version, item.bundleID, item.sha256].contains { $0.localizedCaseInsensitiveContains(key) }
+        }.sorted { left, right in
+            switch order {
+            case "最大": return left.bytes > right.bytes
+            case "名称": return left.name.localizedStandardCompare(right.name) == .orderedAscending
+            default: return left.date > right.date
+            }
+        }
+    }
 
     var body: some View {
         List {
@@ -469,7 +466,8 @@ struct FilesView: View {
                 )
             } else {
                 Section {
-                    ForEach(model.packages) { package in
+                    if visible.isEmpty { ContentUnavailableView.search(text: query) }
+                    ForEach(visible) { package in
                         packageRow(package)
                             .swipeActions {
                                 Button("删除", role: .destructive) {
@@ -478,7 +476,7 @@ struct FilesView: View {
                             }
                     }
                 } header: {
-                    Text("\(model.packages.count) 个已保存安装包")
+                    Text("\(visible.count) 个安装包 · \(ByteCountFormatter.string(fromByteCount: visible.reduce(Int64(0)) { $0 + $1.bytes }, countStyle: .file))")
                 } footer: {
                     Text("结构检查不代表签名有效、来源可信或一定能在当前设备运行。")
                 }
@@ -486,12 +484,22 @@ struct FilesView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("安装包")
+        .searchable(text: $query, prompt: "名称、版本、Bundle ID 或 SHA-256")
+        .toolbar {
+            Menu {
+                Picker("排序", selection: $order) {
+                    Text("最近保存").tag("最新")
+                    Text("文件最大").tag("最大")
+                    Text("名称").tag("名称")
+                }
+            } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+        }
         .confirmationDialog(
-            "删除这个安装包？",
+            "删除「\(toDelete?.name ?? "安装包")」？",
             isPresented: Binding(
                 get: { toDelete != nil },
                 set: { if !$0 { toDelete = nil } }
-            )
+            ), titleVisibility: .visible
         ) {
             if let package = toDelete {
                 Button("删除文件", role: .destructive) {
@@ -557,5 +565,81 @@ struct FilesView: View {
             .font(.subheadline)
         }
         .padding(.vertical, 8)
+    }
+}
+
+private struct TransferShortcut: View {
+    @ObservedObject var session: BrowserSession
+    let model: AppModel
+    var body: some View {
+        if session.downloading || !session.failures.isEmpty {
+            Button {
+                model.selectedTab = 2
+            } label: {
+                HStack {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.indigo)
+                    VStack(alignment: .leading) {
+                        Text(session.downloadName ?? "有下载未完成").lineLimit(1)
+                        Text("排队 \(session.waiting.count) · 失败 \(session.failures.count)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }
+                .padding().background(.background, in: RoundedRectangle(cornerRadius: 16))
+            }.buttonStyle(.plain)
+        }
+    }
+}
+
+private struct TransferView: View {
+    @ObservedObject var session: BrowserSession
+    let model: AppModel
+    var body: some View {
+        List {
+            if session.downloading {
+                Section("当前任务") { DownloadPanel(session: session).listRowInsets(EdgeInsets()) }
+            } else if session.failures.isEmpty {
+                ContentUnavailableView("暂无下载任务", systemImage: "arrow.down.circle",
+                    description: Text("在识别结果中选择安装包，下载完成后会自动归档。"))
+            }
+            if !session.waiting.isEmpty {
+                Section("排队中 · \(session.waiting.count)") {
+                    ForEach(session.waiting) { item in
+                        HStack {
+                            Text(item.name).lineLimit(2)
+                            Spacer()
+                            Button("移除") { session.discard(item) }.buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+            if !session.failures.isEmpty {
+                Section("未完成") {
+                    ForEach(session.failures) { item in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(item.name).font(.headline)
+                            Text(session.failureReasons[item.id] ?? "下载失败").font(.subheadline).foregroundStyle(.secondary)
+                            HStack {
+                                Button("重新下载") { session.start(item) }
+                                Spacer()
+                                Button("移除", role: .destructive) { session.discard(item) }
+                            }.buttonStyle(.borderless)
+                        }.padding(.vertical, 5)
+                    }
+                }
+            }
+            Section {
+                Button { model.selectedTab = 1 } label: {
+                    HStack {
+                        Label("已保存的安装包", systemImage: "shippingbox")
+                        Spacer()
+                        Text("\(model.packages.count)").monospacedDigit()
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
+                }
+            } footer: { Text("下载按加入顺序进行。退出应用后不会保留未完成的任务。") }
+        }
+        .navigationTitle("下载")
     }
 }

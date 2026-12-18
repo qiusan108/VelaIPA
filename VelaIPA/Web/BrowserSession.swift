@@ -16,6 +16,12 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     @Published var pageURL: URL?
     @Published var isLoading = false
     @Published var note = ""
+    @Published private(set) var waiting: [Candidate] = []
+    @Published private(set) var failures: [Candidate] = []
+    @Published private(set) var failureReasons: [String: String] = [:]
+    @Published private(set) var active: Candidate?
+    @Published var resolutionStage = ""
+    @Published var resolutionFailed = false
     @Published var downloadName: String?
     @Published var received: Int64 = 0
     @Published var expected: Int64 = 0
@@ -555,8 +561,24 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
     }
 
+    func containsTask(_ candidate: Candidate) -> Bool {
+        active?.id == candidate.id || waiting.contains { $0.id == candidate.id }
+    }
+    func discard(_ candidate: Candidate) {
+        waiting.removeAll { $0.id == candidate.id }
+        failures.removeAll { $0.id == candidate.id }
+        failureReasons[candidate.id] = nil
+    }
     func start(_ candidate: Candidate) {
-        guard !downloading else { return }
+        guard !containsTask(candidate) else { return }
+        discard(candidate)
+        waiting.append(candidate)
+        advance()
+    }
+    private func advance() {
+        guard !downloading, active == nil, !waiting.isEmpty else { return }
+        let candidate = waiting.removeFirst()
+        active = candidate
         note = ""; downloadName = candidate.name; received = 0; expected = 0; requestedDownload = true
         logDiagnostic("download-start", url: candidate.url, detail: "source=\(candidate.source)")
         downloadToken = UUID(); let token = downloadToken; redirectCount = 0
@@ -588,12 +610,21 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
                 if let partial { try? FileManager.default.removeItem(at: partial) }
             }
         }
-        cleanup(); note = "下载已取消"
+        note = "下载已取消"; cleanup()
+    }
+    private func failTask() {
+        if let active {
+            failureReasons[active.id] = note
+            failures.insert(active, at: 0)
+        }
+        cleanup()
     }
     private func cleanup() {
         if let destination { try? FileManager.default.removeItem(at: destination) }
         destination = nil; currentDownload = nil; progressObserver = nil; downloadName = nil; requestedDownload = false
         downloadToken = UUID()
+        active = nil
+        advance()
     }
     func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse,
                   newRequest request: URLRequest, decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
@@ -604,7 +635,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
               URLRules.webURL(url.absoluteString) != nil,
               !(response.url?.scheme == "https" && url.scheme != "https") else {
             decisionHandler(.cancel)
-            if download === currentDownload { note = "下载跳转过多或连接发生降级，请重新识别"; cleanup() }
+            if download === currentDownload { note = "下载跳转过多或连接发生降级，请重新识别"; failTask() }
             return
         }
         decisionHandler(.allow)
@@ -614,13 +645,13 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         guard download === currentDownload else { completionHandler(nil); return }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             note = "下载失败：服务器没有返回有效文件，请重新识别链接"
-            completionHandler(nil); cleanup(); return
+            completionHandler(nil); failTask(); return
         }
         let type = http.mimeType?.lowercased() ?? ""
         logDiagnostic("download-response", url: http.url, detail: "status=\(http.statusCode) type=\(type) length=\(http.expectedContentLength)")
         guard !type.contains("text/html"), !type.contains("application/json") else {
             note = "服务器返回了网页或错误信息，链接可能已过期"
-            completionHandler(nil); cleanup(); return
+            completionHandler(nil); failTask(); return
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".partial")
         destination = url
@@ -631,7 +662,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         let ns = error as NSError
         logDiagnostic("download-fail", url: download.originalRequest?.url, detail: "domain=\(ns.domain) code=\(ns.code)")
         note = "下载失败：\(error.localizedDescription)。可重新识别后重试。"
-        cleanup()
+        failTask()
     }
     func downloadDidFinish(_ download: WKDownload) {
         guard download === currentDownload, let file = destination else { return }
@@ -643,7 +674,12 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
                 logDiagnostic("download-finish", url: file, detail: "bytes=\(package.bytes) bundle=\(package.bundleID)")
                 note = "已保存：\(package.name)"
                 onPackage?(package)
-            } catch { note = error.localizedDescription }
+            } catch {
+                note = "文件检查失败：\(error.localizedDescription)"
+                checking = false
+                failTask()
+                return
+            }
             checking = false; cleanup()
         }
     }

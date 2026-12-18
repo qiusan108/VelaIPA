@@ -49,7 +49,7 @@ final class AppModel: ObservableObject {
         browser.onPackage = { [weak self] package in
             guard let self else { return }
             self.packages.insert(package, at: 0)
-            do { try PackageStorage.save(self.packages); self.selectedTab = 1 }
+            do { try PackageStorage.save(self.packages) }
             catch { self.browser.note = "文件已保存，但列表记录写入失败：\(error.localizedDescription)" }
         }
     }
@@ -58,6 +58,8 @@ final class AppModel: ObservableObject {
         worker?.cancel(); worker = nil
         pending = []; pendingIDs = []; busy = false
         browser.pendingCount = 0
+        browser.resolutionStage = ""
+        browser.resolutionFailed = false
         if clearResults {
             candidates = []
             testFlightInvite = nil
@@ -104,7 +106,7 @@ final class AppModel: ObservableObject {
                 candidates[index] = candidate
             }
         } else if candidates.count < 128 { candidates.append(candidate) }
-        browser.resultCount = candidates.count
+        browser.resultCount = candidates.count + (testFlightInvite == nil ? 0 : 1)
     }
     private func receive(_ url: URL, source: String, referer: URL?) {
         enqueue(url, source: source, referer: referer)
@@ -120,6 +122,8 @@ final class AppModel: ObservableObject {
         pending.append(PendingLink(url: url, source: source, referer: referer))
         browser.pendingCount = pending.count + (worker == nil ? 0 : 1)
         guard worker == nil else { return }
+        browser.resolutionFailed = false
+        browser.resolutionStage = "正在准备识别"
         busy = true
         let token = generation
         worker = Task {
@@ -153,6 +157,8 @@ final class AppModel: ObservableObject {
             } else {
                 status = "发现 \(candidates.count) 个候选安装包" + (lastError == nil ? "，下载后将检查文件结构" : "；部分入口解析失败，可重新识别")
             }
+            browser.resolutionFailed = candidates.isEmpty && testFlightInvite == nil && lastError != nil
+            browser.resolutionStage = ""
             browser.note = status
         }
     }
@@ -170,7 +176,7 @@ final class AppModel: ObservableObject {
                 throw VelaError.message("TestFlight 页面已响应，但没有识别到有效公开邀请")
             }
             testFlightInvite = invite
-            browser.resultCount = 1
+            browser.resultCount = candidates.count + 1
             return
         }
         let url: URL
@@ -181,6 +187,7 @@ final class AppModel: ObservableObject {
             guard let web = URLRules.webURL(original.absoluteString) else { return }
             url = web
         }
+        browser.resolutionStage = url.pathExtension.lowercased() == "ipa" ? "正在检查 IPA 文件头" : "正在读取网页或安装清单"
         browser.logDiagnostic("resolver-target", url: nil, detail: "depth=\(depth) doubleSlash=\(url.path.hasPrefix("//")) directIPA=\(url.pathExtension.lowercased() == "ipa")")
         if url.pathExtension.lowercased() == "ipa" {
             let bytes = try await probePackage(url, referer)
@@ -205,6 +212,7 @@ final class AppModel: ObservableObject {
         let packages = parser.manifest(page.data, base: page.url, source: "安装清单", referer: referer ?? page.url)
         browser.logDiagnostic("resolver-document", url: nil, detail: "bytes=\(page.data.count) packages=\(packages.count)")
         if !packages.isEmpty {
+            browser.resolutionStage = "已解析清单，正在检查安装包"
             var verified = 0
             var lastPackageError: Error?
             for package in packages {
