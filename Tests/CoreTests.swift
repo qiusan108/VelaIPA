@@ -364,6 +364,23 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(model.candidates.first?.verifiedBytes, 136_222_886)
     }
 
+    @MainActor func testInstallFetchFailureIsVisibleWithoutSignedURL() async throws {
+        let model = AppModel(fetch: { url, _ in
+            XCTAssertEqual(url.port, 2000)
+            XCTAssertEqual(url.path, "//storage/mdm/plist/demo.plist")
+            throw URLError(.timedOut)
+        }, importCookies: { _ in }, exportCookies: { _ in })
+        let link = URL(string: "itms-services://?action=download-manifest&url=https%3A%2F%2Fsite.test%3A2000%2F%2Fstorage%2Fmdm%2Fplist%2Fdemo.plist%3Ftoken%3DsecretValue")!
+        model.browser.onLink?(link, "安装按钮", nil)
+        model.rescanPage()
+        try await waitForIdle(model)
+        let log = try String(contentsOf: model.browser.diagnosticExportURL, encoding: .utf8)
+        XCTAssertTrue(log.contains("rescan-deferred"))
+        XCTAssertTrue(log.contains("resolver-failed"))
+        XCTAssertTrue(log.contains("code=-1001"))
+        XCTAssertTrue(log.contains("results=0 errors=true"))
+        XCTAssertFalse(log.contains("secretValue"))
+    }
     @MainActor func testFailedManifestCanBeRetriedAtSameURL() async throws {
         var calls = 0
         let model = AppModel(fetch: { url, _ in

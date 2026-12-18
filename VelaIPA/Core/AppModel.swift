@@ -83,6 +83,11 @@ final class AppModel: ObservableObject {
         showBrowser = true
     }
     func rescanPage() {
+        if busy {
+            browser.note = "正在解析安装入口，请等待当前识别完成"
+            browser.logDiagnostic("rescan-deferred", url: nil, detail: "busy=true")
+            return
+        }
         guard let url = browser.webView.url, URLRules.webURL(url.absoluteString) != nil else { return }
         reset(clearResults: true)
         input = url.absoluteString; browserEntryURL = url
@@ -123,18 +128,22 @@ final class AppModel: ObservableObject {
                 let next = pending.removeFirst()
                 browser.pendingCount = pending.count + 1
                 status = "正在识别入口，还剩 \(pending.count) 项…"
+                browser.logDiagnostic("resolver-start", url: nil, detail: "install=\(next.url.scheme?.lowercased() == "itms-services") pending=\(pending.count)")
                 await importCookies(browser)
                 guard token == generation, !Task.isCancelled else { return }
                 do {
                     try await resolve(next.url, source: next.source, referer: next.referer, depth: 0, token: token, budget: ResolutionBudget())
                 } catch {
                     if Task.isCancelled || token != generation { return }
+                    let reason = (error as? VelaError)?.errorDescription ?? "network code=\((error as NSError).code)"
+                    browser.logDiagnostic("resolver-failed", url: nil, detail: reason)
                     lastError = error
                 }
                 guard token == generation else { return }
                 pendingIDs.remove(next.url.absoluteString)
             }
             guard token == generation else { return }
+            browser.logDiagnostic("resolver-finished", url: nil, detail: "results=\(candidates.count) errors=\(lastError != nil)")
             worker = nil; busy = false; browser.pendingCount = 0
             if let invite = testFlightInvite {
                 status = "TestFlight · \(invite.displayName) · \(invite.state.label)"
@@ -172,6 +181,7 @@ final class AppModel: ObservableObject {
             guard let web = URLRules.webURL(original.absoluteString) else { return }
             url = web
         }
+        browser.logDiagnostic("resolver-target", url: nil, detail: "depth=\(depth) doubleSlash=\(url.path.hasPrefix("//")) directIPA=\(url.pathExtension.lowercased() == "ipa")")
         if url.pathExtension.lowercased() == "ipa" {
             let bytes = try await probePackage(url, referer)
             add(Candidate(url: url, source: source, referer: referer, verifiedBytes: bytes), token: token)
@@ -183,6 +193,7 @@ final class AppModel: ObservableObject {
         let page = try await fetch(url, referer)
         try Task.checkCancellation()
         guard token == generation else { return }
+        browser.logDiagnostic("resolver-received", url: nil, detail: "bytes=\(page.data.count) package=\(page.isPackage)")
         await exportCookies(browser)
         try Task.checkCancellation()
         guard token == generation else { return }
@@ -198,7 +209,9 @@ final class AppModel: ObservableObject {
             var lastPackageError: Error?
             for package in packages {
                 do {
+                    try Task.checkCancellation()
                     let bytes = try await probePackage(package.url, package.referer)
+                    guard token == generation, !Task.isCancelled else { return }
                     browser.logDiagnostic("manifest-probe-ok", url: nil, detail: "bytes=\(bytes ?? -1)")
                     var candidate = package
                     candidate.verifiedBytes = bytes
@@ -206,6 +219,7 @@ final class AppModel: ObservableObject {
                     verified += 1
                 } catch {
                     let reason = (error as? VelaError)?.errorDescription ?? "network code=\((error as NSError).code)"
+                    guard token == generation, !Task.isCancelled else { return }
                     browser.logDiagnostic("manifest-probe-failed", url: nil, detail: reason)
                     lastPackageError = error
                 }

@@ -177,7 +177,9 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     func open(_ url: URL) {
         guard URLRules.webURL(url.absoluteString) != nil else { return }
         clearDiagnostics()
-        logDiagnostic("open-entry", url: url)
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        logDiagnostic("open-entry", url: url, detail: "version=\(version) build=\(build)")
         location.begin(url)
         loadDistribution(url)
     }
