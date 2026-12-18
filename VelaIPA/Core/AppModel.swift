@@ -111,14 +111,21 @@ final class AppModel: ObservableObject {
     private func receive(_ url: URL, source: String, referer: URL?) {
         enqueue(url, source: source, referer: referer)
     }
+    private func requestKey(_ url: URL) -> String {
+        (URLRules.manifestURL(url) ?? url).absoluteString
+    }
     private func enqueue(_ url: URL, source: String, referer: URL?) {
-        guard !pendingIDs.contains(url.absoluteString) else { return }
+        let key = requestKey(url)
+        guard !pendingIDs.contains(key) else {
+            browser.logDiagnostic("resolver-coalesced", url: nil)
+            return
+        }
         guard pending.count < 64 else {
             status = "网页入口较多，部分入口未入队；处理完成后可重新识别当前页"
             browser.note = status
             return
         }
-        pendingIDs.insert(url.absoluteString)
+        pendingIDs.insert(key)
         pending.append(PendingLink(url: url, source: source, referer: referer))
         browser.pendingCount = pending.count + (worker == nil ? 0 : 1)
         guard worker == nil else { return }
@@ -141,10 +148,11 @@ final class AppModel: ObservableObject {
                     if Task.isCancelled || token != generation { return }
                     let reason = (error as? VelaError)?.errorDescription ?? "network code=\((error as NSError).code)"
                     browser.logDiagnostic("resolver-failed", url: nil, detail: reason)
-                    lastError = error
+                    let stage = browser.resolutionStage
+                    lastError = VelaError.message("\(stage) · \(Self.explain(error))")
                 }
                 guard token == generation else { return }
-                pendingIDs.remove(next.url.absoluteString)
+                pendingIDs.remove(requestKey(next.url))
             }
             guard token == generation else { return }
             browser.logDiagnostic("resolver-finished", url: nil, detail: "results=\(candidates.count) errors=\(lastError != nil)")
@@ -161,6 +169,17 @@ final class AppModel: ObservableObject {
             browser.resolutionStage = ""
             browser.note = status
         }
+    }
+    private static func explain(_ error: Error) -> String {
+        if let e = error as? URLError {
+            switch e.code {
+            case .timedOut: return "请求超时，请检查网络后重试"
+            case .notConnectedToInternet, .networkConnectionLost: return "网络已断开，恢复连接后重试"
+            case .cannotFindHost, .dnsLookupFailed: return "域名解析失败，请检查网址或网络"
+            default: break
+            }
+        }
+        return error.localizedDescription
     }
     private func resolve(_ original: URL, source: String, referer: URL?, depth: Int, token: UUID, budget: ResolutionBudget) async throws {
         try Task.checkCancellation()
@@ -235,9 +254,26 @@ final class AppModel: ObservableObject {
             if verified == 0, let lastPackageError { throw lastPackageError }
             return
         }
-        guard let text = String(data: page.data, encoding: .utf8) ?? String(data: page.data, encoding: .utf16) else { return }
+        let expectsManifest = original.scheme?.lowercased() == "itms-services" ||
+            url.pathExtension.lowercased() == "plist" || url.path.contains("/mdm/plist/")
+        if expectsManifest {
+            browser.resolutionStage = "解析安装清单"
+            if page.data.isEmpty { throw VelaError.message("服务器返回空清单，请重新获取入口") }
+        }
+        guard let text = String(data: page.data, encoding: .utf8) ?? String(data: page.data, encoding: .utf16) else {
+            if expectsManifest { throw VelaError.message("无法解析清单或未找到软件包条目") }
+            return
+        }
         var lastError: Error?
-        for (link, kind) in parser.scan(text, base: page.url).prefix(64) {
+        let links = parser.scan(text, base: page.url).prefix(64)
+        if expectsManifest && links.isEmpty {
+            let prefix = text.prefix(256).lowercased()
+            if prefix.contains("<html") || prefix.contains("<!doctype html") {
+                throw VelaError.message("清单地址返回了网页，请在原分发页重新获取链接")
+            }
+            throw VelaError.message("清单中没有可用的软件包地址")
+        }
+        for (link, kind) in links {
             do { try await resolve(link, source: kind == .ipa ? "页面链接" : source, referer: page.url, depth: depth + 1, token: token, budget: budget) }
             catch {
                 if Task.isCancelled { throw CancellationError() }

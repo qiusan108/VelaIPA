@@ -364,6 +364,23 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(model.candidates.first?.verifiedBytes, 136_222_886)
     }
 
+    @MainActor func testWrappedManifestSharesOnlyExactPendingRequest() async throws {
+        var seen: [String] = []
+        let model = AppModel(fetch: { url, _ in
+            seen.append(url.absoluteString)
+            return FetchedPage(url: url, data: Data("<html>expired</html>".utf8), isPackage: false)
+        }, importCookies: { _ in }, exportCookies: { _ in })
+        let base = "https://site.test:2000//storage/app.plist?key=1"
+        for raw in [base, "itms-services://?action=download-manifest&url=https%3A%2F%2Fsite.test%3A2000%2F%2Fstorage%2Fapp.plist%3Fkey%3D1",
+                    base + "2", "https://site.test:2000/storage/app.plist?key=1"] {
+            model.browser.onLink?(URL(string: raw)!, "test", nil)
+        }
+        try await waitForIdle(model)
+        XCTAssertEqual(seen, [base, base + "2", "https://site.test:2000/storage/app.plist?key=1"])
+        XCTAssertTrue(model.status.contains("返回了网页"))
+        XCTAssertTrue(model.browser.resolutionFailed)
+        XCTAssertTrue(model.candidates.isEmpty)
+    }
     @MainActor func testDownloadQueueKeepsOrderAndRejectsDuplicates() {
         let session = BrowserSession()
         session.downloadName = "busy"

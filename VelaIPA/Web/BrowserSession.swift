@@ -50,6 +50,15 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     var onPackage: ((SavedPackage) -> Void)?
     private(set) var webView: WKWebView!
     private let relay = MessageRelay()
+    struct Checkpoint {
+        let data: Data
+        let file: URL
+    }
+    private var checkpoints: [String: Checkpoint] = [:]
+    @Published private(set) var paused = Set<String>()
+    @Published private(set) var pausing = false
+    var canPause: Bool { !checking && !pausing && currentDownload != nil && destination != nil && received > 0 }
+    func canResume(_ item: Candidate) -> Bool { checkpoints[item.id] != nil }
     private var currentDownload: WKDownload?
     private var progressObserver: NSKeyValueObservation?
     private var destination: URL?
@@ -568,11 +577,23 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         waiting.removeAll { $0.id == candidate.id }
         failures.removeAll { $0.id == candidate.id }
         failureReasons[candidate.id] = nil
+        paused.remove(candidate.id)
+        if let saved = checkpoints.removeValue(forKey: candidate.id) {
+            try? FileManager.default.removeItem(at: saved.file)
+        }
     }
     func start(_ candidate: Candidate) {
         guard !containsTask(candidate) else { return }
         discard(candidate)
         waiting.append(candidate)
+        advance()
+    }
+    func resume(_ item: Candidate) {
+        guard !containsTask(item), canResume(item) else { return }
+        failures.removeAll { $0.id == item.id }
+        failureReasons[item.id] = nil
+        paused.remove(item.id)
+        waiting.append(item)
         advance()
     }
     private func advance() {
@@ -582,30 +603,68 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         note = ""; downloadName = candidate.name; received = 0; expected = 0; requestedDownload = true
         logDiagnostic("download-start", url: candidate.url, detail: "source=\(candidate.source)")
         downloadToken = UUID(); let token = downloadToken; redirectCount = 0
+        if let saved = checkpoints.removeValue(forKey: candidate.id) {
+            destination = saved.file
+            logDiagnostic("download-resume", url: nil)
+            webView.resumeDownload(fromResumeData: saved.data) { [weak self] download in
+                self?.attach(download, token: token)
+            }
+            return
+        }
         var request = URLRequest(url: candidate.url)
         request.setValue(URLRules.referer(candidate.referer, for: candidate.url), forHTTPHeaderField: "Referer")
         if let userAgent = webView.customUserAgent { request.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
         // WKDownload keeps the WKWebView cookie/session context, including HttpOnly cookies.
         webView.startDownload(using: request) { [weak self] download in
-            guard let self else { return }
-            guard self.requestedDownload, self.downloadToken == token else { download.cancel { _ in }; return }
-            self.currentDownload = download
-            download.delegate = self
-            self.progressObserver = download.progress.observe(\.completedUnitCount, options: [.initial, .new]) { [weak self] progress, _ in
-                let done = progress.completedUnitCount, total = progress.totalUnitCount
-                Task { @MainActor in
-                    guard let self, self.downloadToken == token else { return }
-                    self.received = done; self.expected = total
-                }
+            self?.attach(download, token: token)
+        }
+    }
+    private func attach(_ download: WKDownload, token: UUID) {
+        guard self.requestedDownload, self.downloadToken == token else { download.cancel { _ in }; return }
+        self.currentDownload = download
+        download.delegate = self
+        self.progressObserver = download.progress.observe(\.completedUnitCount, options: [.initial, .new]) { [weak self] progress, _ in
+            let done = progress.completedUnitCount, total = progress.totalUnitCount
+            Task { @MainActor in
+                guard let self, self.downloadToken == token, !self.pausing else { return }
+                self.received = done; self.expected = total
             }
         }
     }
+    func pauseDownload() {
+        guard canPause, let download = currentDownload else { return }
+        pausing = true
+        let token = downloadToken
+        currentDownload = nil
+        progressObserver = nil
+        download.cancel { [weak self] data in
+            guard let self, self.downloadToken == token else { return }
+            self.pausing = false
+            self.hold(data, pausedByUser: true)
+        }
+    }
+    private func hold(_ data: Data?, pausedByUser: Bool) {
+        if let active {
+            if pausedByUser { paused.insert(active.id) }
+            let size = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            if let data, !data.isEmpty, let file = destination {
+                checkpoints[active.id] = Checkpoint(data: data, file: file)
+                destination = nil
+                note = (pausedByUser ? "已暂停" : note) + " · 已接收 \(size)，可尝试续传"
+            } else {
+                note = (pausedByUser ? "已停止" : note) + " · 未获得断点，需从头下载"
+            }
+            logDiagnostic("download-held", url: nil, detail: "paused=\(pausedByUser) resumable=\(canResume(active))")
+        }
+        failTask()
+    }
     func cancelDownload() {
-        guard !checking else { return }
+        guard !checking, !pausing else { return }
         requestedDownload = false
         let partial = destination
         if let currentDownload {
             destination = nil
+            self.currentDownload = nil
             currentDownload.cancel { _ in
                 if let partial { try? FileManager.default.removeItem(at: partial) }
             }
@@ -654,6 +713,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             completionHandler(nil); failTask(); return
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".partial")
+        if let previous = destination { try? FileManager.default.removeItem(at: previous) }
         destination = url
         completionHandler(url)
     }
@@ -661,8 +721,8 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         guard download === currentDownload else { return }
         let ns = error as NSError
         logDiagnostic("download-fail", url: download.originalRequest?.url, detail: "domain=\(ns.domain) code=\(ns.code)")
-        note = "下载失败：\(error.localizedDescription)。可重新识别后重试。"
-        failTask()
+        note = "下载失败：\(error.localizedDescription)"
+        hold(resumeData, pausedByUser: false)
     }
     func downloadDidFinish(_ download: WKDownload) {
         guard download === currentDownload, let file = destination else { return }

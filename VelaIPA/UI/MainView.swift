@@ -356,9 +356,9 @@ struct CandidateCard: View {
                 Spacer()
 
                 Button {
-                    session.start(candidate)
+                    if session.canResume(candidate) { session.resume(candidate) } else { session.start(candidate) }
                 } label: {
-                    Label(session.containsTask(candidate) ? "已在队列" : (session.downloading ? "加入队列" : "下载 IPA"), systemImage: "arrow.down")
+                    Label(session.containsTask(candidate) ? "已在队列" : (session.canResume(candidate) ? "尝试续传" : (session.downloading ? "加入队列" : "下载 IPA")), systemImage: "arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(session.containsTask(candidate))
@@ -400,13 +400,16 @@ struct DownloadPanel: View {
                         Spacer()
 
                         if !session.checking {
+                            Button(session.pausing ? "暂停中" : "暂停") { session.pauseDownload() }
+                                .disabled(!session.canPause)
+                                .font(.subheadline)
                             Button("取消", role: .destructive) {
                                 session.cancelDownload()
-                            }
+                            }.disabled(session.pausing)
                             .font(.subheadline)
                         }
                     }
-
+                    .buttonStyle(.borderless)
                     Text(name)
                         .font(.subheadline)
                         .lineLimit(2)
@@ -580,7 +583,7 @@ private struct TransferShortcut: View {
                     Image(systemName: "arrow.down.circle.fill").foregroundStyle(.indigo)
                     VStack(alignment: .leading) {
                         Text(session.downloadName ?? "有下载未完成").lineLimit(1)
-                        Text("排队 \(session.waiting.count) · 失败 \(session.failures.count)")
+                        Text("排队 \(session.waiting.count) · 暂停 \(session.paused.count) · 失败 \(session.failures.count - session.paused.count)")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -621,7 +624,10 @@ private struct TransferView: View {
                             Text(item.name).font(.headline)
                             Text(session.failureReasons[item.id] ?? "下载失败").font(.subheadline).foregroundStyle(.secondary)
                             HStack {
-                                Button("重新下载") { session.start(item) }
+                                if session.canResume(item) {
+                                    Button("尝试续传") { session.resume(item) }
+                                }
+                                Button("从头下载") { session.start(item) }
                                 Spacer()
                                 Button("移除", role: .destructive) { session.discard(item) }
                             }.buttonStyle(.borderless)
@@ -638,7 +644,7 @@ private struct TransferView: View {
                         Image(systemName: "chevron.right").font(.caption)
                     }
                 }
-            } footer: { Text("下载按加入顺序进行。退出应用后不会保留未完成的任务。") }
+            } footer: { Text("下载按加入顺序进行。暂停后会处理下一项。断点仅在本次运行内有效，无法续传时可从头下载。") }
         }
         .navigationTitle("下载")
     }
