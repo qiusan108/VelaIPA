@@ -31,6 +31,18 @@ struct BrowserSheet: View {
                 }
 
                 compactStatusBar
+                if session.pendingCount > 0 || session.resolutionFailed {
+                    HStack {
+                        Label("清单 \(session.manifestCount)", systemImage: "doc.text")
+                        Spacer()
+                        Label("检查 \(session.probeCount)", systemImage: "shippingbox")
+                        Spacer()
+                        Text(session.pendingCount > 0 ? "处理中 \(session.pendingCount)" : "未通过验证")
+                    }
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .padding(.horizontal, 14).padding(.bottom, 8)
+                    .background(Color(.secondarySystemBackground))
+                }
 
                 BrowserView(webView: session.webView)
 
@@ -82,7 +94,7 @@ struct BrowserSheet: View {
                             }
                             if let invite = model.testFlightInvite { TestFlightCard(invite: invite) }
                             ForEach(model.candidates) { candidate in
-                                CandidateCard(candidate: candidate, session: root.browser)
+                                CandidateCard(candidate: candidate, session: root.browser, origin: session)
                             }
                             if session.resultCount > 0 || !root.browser.failures.isEmpty || root.browser.downloading {
                                 Button("查看下载任务") {

@@ -3,6 +3,53 @@ import WebKit
 @testable import VelaIPA
 
 final class CoreTests: XCTestCase {
+    @MainActor func testIsolatedTabsDoNotShareResolverCookies() throws {
+        let a = BrowserSession(isolated: true)
+        let b = BrowserSession(isolated: true)
+        XCTAssertFalse(a.webView.configuration.websiteDataStore.isPersistent)
+        XCTAssertFalse(a.webView.configuration.websiteDataStore === b.webView.configuration.websiteDataStore)
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [.name: "session", .value: "demo", .domain: "site.test", .path: "/"]))
+        a.resolverCookies.setCookie(cookie)
+        XCTAssertTrue(a.resolverCookies.cookies?.contains { $0.name == "session" } == true)
+        XCTAssertFalse(b.resolverCookies.cookies?.contains { $0.name == "session" } == true)
+    }
+
+    @MainActor func testOnlyReuseSuccessfulProbesWithinBatch() async throws {
+        var probes = 0
+        let model = AppModel(fetch: { url, _ in try self.manifestPage(url) },
+                             probePackage: { _, _ in probes += 1; return nil },
+                             importCookies: { _ in }, exportCookies: { _ in })
+        let origin = URL(string: "https://site.test/")!
+        for path in ["a/demo.plist", "b/demo.plist"] {
+            model.browser.onLink?(origin.appendingPathComponent(path), "测试", origin)
+        }
+        try await waitForIdle(model)
+        XCTAssertEqual(model.browser.manifestCount, 2)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(model.candidates.count, 1)
+        model.browser.onLink?(origin.appendingPathComponent("a/demo.plist"), "测试", origin)
+        try await waitForIdle(model)
+        XCTAssertEqual(probes, 2)
+    }
+
+    func testRecoverySkipsSymbolicLinksAndLeavesInvalidFilesIntact() throws {
+        try PackageStorage.prepare()
+        let file = PackageStorage.directory.appendingPathComponent(UUID().uuidString + ".ipa")
+        let link = PackageStorage.directory.appendingPathComponent(UUID().uuidString + ".ipa")
+        defer {
+            try? FileManager.default.removeItem(at: link)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let data = Data("not an archive".utf8)
+        try data.write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertFalse(PackageStorage.isPackageFile(link))
+        let (items, skipped) = try PackageStorage.recover(excluding: [])
+        XCTAssertFalse(items.contains { $0.filename == file.lastPathComponent })
+        XCTAssertGreaterThanOrEqual(skipped, 1)
+        XCTAssertEqual(try Data(contentsOf: file), data)
+    }
+
     func testBinaryMetadataAndStrictPackageProbes() throws {
         let plist = try PropertyListSerialization.data(fromPropertyList: ["items": ["sample"]], format: .binary, options: 0)
         var body = Data()

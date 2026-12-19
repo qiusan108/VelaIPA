@@ -41,7 +41,7 @@ struct TransferRecord: Codable, Identifiable {
 }
 
 @MainActor
-final class BackgroundJobs: NSObject, ObservableObject, URLSessionDownloadDelegate {
+final class BackgroundJobs: NSObject, ObservableObject, @preconcurrency URLSessionDownloadDelegate {
     static let shared = BackgroundJobs()
     nonisolated static var folder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Transfers", isDirectory: true)
@@ -88,12 +88,12 @@ final class BackgroundJobs: NSObject, ObservableObject, URLSessionDownloadDelega
         let previous = records
         session.getAllTasks { tasks in
             DispatchQueue.main.async {
-                for job in previous {
+                for job in previous where !self.inspecting.contains(job.id) {
                     guard let i = self.records.firstIndex(where: { $0.id == job.id && $0.taskID == job.taskID && $0.paused == job.paused }) else { continue }
                     if FileManager.default.fileExists(atPath: job.staging.path) {
                         self.inspect(job)
                     } else if job.taskID >= 0 {
-                        if let task = tasks.first(where: { $0.taskIdentifier == job.taskID }) {
+                        if let task = tasks.first(where: { $0.taskIdentifier == job.taskID && $0.taskDescription == job.id.uuidString }) {
                             if job.paused { if task.state == .running { task.suspend() } }
                             else if task.state == .suspended { task.resume() }
                         } else {
@@ -111,14 +111,15 @@ final class BackgroundJobs: NSObject, ObservableObject, URLSessionDownloadDelega
         records.append(TransferRecord(url: item.url, name: item.name))
         launch(records.count - 1)
     }
-    private func launch(_ i: Int) {
+    private func launch(_ i: Int, delay: TimeInterval = 0) {
         var req = URLRequest(url: records[i].url)
         req.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "wifiOnly")
         let task = session.downloadTask(with: req)
         task.taskDescription = records[i].id.uuidString
         records[i].taskID = task.taskIdentifier
         records[i].paused = false
-        records[i].message = ""
+        records[i].message = delay > 0 ? "等待系统重试 · 第 \(records[i].retries)/2 次" : ""
+        if delay > 0 { task.earliestBeginDate = Date().addingTimeInterval(delay) }
         records[i].done = 0
         records[i].speed = 0
         records[i].total = 0
@@ -153,6 +154,7 @@ final class BackgroundJobs: NSObject, ObservableObject, URLSessionDownloadDelega
     func urlSession(_ session: URLSession, downloadTask task: URLSessionDownloadTask, didWriteData bytes: Int64,
                     totalBytesWritten done: Int64, totalBytesExpectedToWrite total: Int64) {
         guard let i = find(task), !records[i].paused else { return }
+        if !records[i].message.isEmpty { records[i].message = "" }
         let id = records[i].id
         let now = Date()
         if let (date, count) = samples[id] {
@@ -170,6 +172,13 @@ final class BackgroundJobs: NSObject, ObservableObject, URLSessionDownloadDelega
         let code = (task.response as? HTTPURLResponse)?.statusCode ?? 0
         guard task.response?.url?.scheme == "https", (200...299).contains(code) else {
             fail(i, "下载响应异常 · HTTP \(code)", retry: [408, 500, 502, 503, 504].contains(code))
+            return
+        }
+        if let http = task.response as? HTTPURLResponse, code == 200,
+           http.value(forHTTPHeaderField: "Content-Encoding") == nil, http.expectedContentLength > 0,
+           let bytes = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           Int64(bytes) != http.expectedContentLength {
+            fail(i, "下载不完整，文件大小与响应不符", retry: true)
             return
         }
         do {
@@ -204,9 +213,9 @@ final class BackgroundJobs: NSObject, ObservableObject, URLSessionDownloadDelega
         fail(i, error.localizedDescription, retry: ns.domain == NSURLErrorDomain && [-1001,-1005,-1009].contains(ns.code))
     }
     private func fail(_ i: Int, _ message: String, retry: Bool) {
-        if retry && records[i].retries < 1 && !records[i].paused && !UserDefaults.standard.bool(forKey: "noRetry") {
+        if retry && records[i].retries < 2 && !records[i].paused && !UserDefaults.standard.bool(forKey: "noRetry") {
             records[i].retries += 1
-            launch(i)
+            launch(i, delay: records[i].retries == 1 ? 5 : 30)
         } else {
             records[i].taskID = -1
             records[i].paused = false

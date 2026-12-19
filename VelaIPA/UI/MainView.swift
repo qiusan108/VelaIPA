@@ -330,6 +330,7 @@ struct TestFlightCard: View {
 struct CandidateCard: View {
     let candidate: Candidate
     @ObservedObject var session: BrowserSession
+    var origin: BrowserSession? = nil
     @State private var copied = false
     @ObservedObject private var jobs = BackgroundJobs.shared
 
@@ -384,7 +385,7 @@ struct CandidateCard: View {
                 Spacer()
 
                 Button {
-                    if session.canResume(candidate) { session.resume(candidate) } else { session.start(candidate) }
+                    if session.canResume(candidate) { session.resume(candidate) } else { session.start(candidate, origin: origin ?? session) }
                 } label: {
                     Label(session.containsTask(candidate) ? "已在队列" : (session.canResume(candidate) ? "尝试续传" : (session.downloading ? "加入队列" : "下载 IPA")), systemImage: "arrow.down")
                 }
@@ -477,6 +478,8 @@ struct DownloadPanel: View {
 struct FilesView: View {
     @ObservedObject var model: AppModel
     @State private var picking = false
+    @AppStorage("libraryGrid") private var grid = false
+    @State private var detail: SavedPackage?
     @State private var toDelete: SavedPackage?
     @State private var query = ""
     @State private var order = "最新"
@@ -505,13 +508,33 @@ struct FilesView: View {
             } else {
                 Section {
                     if visible.isEmpty { ContentUnavailableView.search(text: query) }
-                    ForEach(visible) { package in
-                        packageRow(package)
-                            .swipeActions {
-                                Button("删除", role: .destructive) {
-                                    toDelete = package
+                    if grid && !visible.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 12)], spacing: 12) {
+                            ForEach(visible) { package in
+                                Button { detail = package } label: {
+                                    VStack(spacing: 6) {
+                                        packageIcon(package)
+                                        Text(package.name).font(.subheadline.bold()).lineLimit(1)
+                                        Text(package.version).font(.caption).lineLimit(1)
+                                        Text(ByteCountFormatter.string(fromByteCount: package.bytes, countStyle: .file))
+                                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                    .padding(.vertical, 14).frame(maxWidth: .infinity)
+                                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                                 }
+                                .buttonStyle(.plain)
+                                .contextMenu { Button("删除文件", role: .destructive) { toDelete = package } }
                             }
+                        }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                    } else {
+                        ForEach(visible) { package in
+                            packageRow(package)
+                                .swipeActions {
+                                    Button("删除", role: .destructive) {
+                                        toDelete = package
+                                    }
+                                }
+                        }
                     }
                 } header: {
                     Text("\(visible.count) 个安装包 · \(ByteCountFormatter.string(fromByteCount: visible.reduce(Int64(0)) { $0 + $1.bytes }, countStyle: .file))")
@@ -522,6 +545,18 @@ struct FilesView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("资料库")
+        .sheet(item: $detail) { package in
+            NavigationStack {
+                List { packageRow(package) }
+                    .navigationTitle("安装包详情").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("完成") { detail = nil } }
+            }.presentationDetents([.medium, .large])
+        }
+        .toolbar {
+            Button { grid.toggle() } label: {
+                Label(grid ? "列表" : "网格", systemImage: grid ? "list.bullet" : "square.grid.2x2")
+            }
+        }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
             do { model.bringIn(try result.get()) }
             catch { model.libraryMessage = error.localizedDescription }
@@ -532,12 +567,14 @@ struct FilesView: View {
         .searchable(text: $query, prompt: "名称、版本、Bundle ID 或 SHA-256")
         .toolbar {
             Menu {
+                Button("恢复未收录的 IPA", systemImage: "arrow.clockwise") { model.repairLibrary() }
+                    .disabled(model.repairing)
                 Picker("排序", selection: $order) {
                     Text("最近保存").tag("最新")
                     Text("文件最大").tag("最大")
                     Text("名称").tag("名称")
                 }
-            } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+            } label: { Label("资料库选项", systemImage: "ellipsis.circle") }
         }
         .confirmationDialog(
             "删除「\(toDelete?.name ?? "安装包")」？",
@@ -555,15 +592,19 @@ struct FilesView: View {
         }
     }
 
+    @ViewBuilder private func packageIcon(_ package: SavedPackage) -> some View {
+        if let data = package.iconData, let image = UIImage(data: data) {
+            Image(uiImage: image).resizable().frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 11))
+        } else { Image(systemName: "shippingbox.fill")
+            .foregroundStyle(.indigo)
+            .frame(width: 38, height: 38)
+            .background(.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10)) }
+    }
+
     private func packageRow(_ package: SavedPackage) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .top, spacing: 12) {
-                if let data = package.iconData, let image = UIImage(data: data) {
-                    Image(uiImage: image).resizable().frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 11))
-                } else { Image(systemName: "shippingbox.fill")
-                    .foregroundStyle(.indigo)
-                    .frame(width: 38, height: 38)
-                    .background(.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10)) }
+                packageIcon(package)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(package.name)
@@ -765,7 +806,7 @@ private struct BrowserHome: View {
         guard let url = URLRules.input(value), URLRules.webURL(url.absoluteString) != nil else { issue = "请输入有效网页地址"; return }
         guard tabs.pages.count < 8 else { issue = "已有 8 个标签，请先关闭一个"; return }
         issue = ""
-        let tab = AppModel()
+        let tab = AppModel(isolated: true)
         tab.input = url.absoluteString
         tab.openBrowser()
         tabs.present(tab)
@@ -838,7 +879,7 @@ private struct Preferences: View {
             }
             Section("后台直链下载") {
                 Toggle("新任务禁用蜂窝网络", isOn: $wifi)
-                Toggle("网络异常时自动重试一次", isOn: Binding(get: { !noRetry }, set: { noRetry = !$0 }))
+                Toggle("后台下载遇到暂时故障时最多重试两次", isOn: Binding(get: { !noRetry }, set: { noRetry = !$0 }))
             }
             Section("浏览与隐私") {
                 Toggle("记录最近访问", isOn: $history)
@@ -854,7 +895,7 @@ private struct Preferences: View {
                 ShareLink(item: model.browser.diagnosticExportURL) { Label("导出日志", systemImage: "square.and.arrow.up") }
                 Button("清除日志") { model.browser.clearDiagnostics(); message = "已清除首页日志" }
             }
-            Section { LabeledContent("VelaIPA", value: "0.3.0 · 25") }
+            Section { LabeledContent("VelaIPA", value: "0.4.0 · 26") }
         }.navigationTitle("设置")
     }
 }

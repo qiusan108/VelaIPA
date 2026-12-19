@@ -82,7 +82,13 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     private(set) var diagnosticExportURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("VelaIPA-diagnostic-\(UUID().uuidString).log")
 
-    override init() {
+    @Published var manifestCount = 0
+    @Published var probeCount = 0
+    let resolverCookies = URLSessionConfiguration.ephemeral.httpCookieStorage!
+    private var origins: [String: WKWebView] = [:]
+
+    override convenience init() { self.init(isolated: false) }
+    init(isolated: Bool) {
         super.init()
         let controller = WKUserContentController()
         for name in ["LinkScanner", "BrowserProbe"] {
@@ -95,7 +101,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         controller.add(relay, name: "vela")
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = controller
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = isolated ? .nonPersistent() : .default()
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -129,7 +135,15 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         let safeDetail = String(detail.replacingOccurrences(of: "\n", with: " ").prefix(240))
         diagnosticLines.append("[\(stamp)] \(String(stage.prefix(48))) \(safeURL)" + (safeDetail.isEmpty ? "" : " | \(safeDetail)"))
         if diagnosticLines.count > diagnosticLimit {
-            diagnosticLines.removeFirst(diagnosticLines.count - diagnosticLimit)
+            diagnosticLines.removeFirst(100)
+        } else if !diagnosticLines.isEmpty, let handle = try? FileHandle(forWritingTo: diagnosticExportURL) {
+            defer { try? handle.close() }
+            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(("\n" + diagnosticLines[diagnosticLines.count - 1]).utf8))
+                diagnosticCount = diagnosticLines.count
+                return
+            } catch { /* Rebuild the file below after an interrupted append. */ }
         }
         diagnosticCount = diagnosticLines.count
         let header = [
@@ -262,11 +276,11 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     func copyCookiesForResolver() async {
         let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
         guard !Task.isCancelled else { return }
-        for old in HTTPCookieStorage.shared.cookies ?? [] { HTTPCookieStorage.shared.deleteCookie(old) }
-        for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
+        for old in resolverCookies.cookies ?? [] { resolverCookies.deleteCookie(old) }
+        for cookie in cookies { resolverCookies.setCookie(cookie) }
     }
     func copyResolverCookiesToBrowser() async {
-        for cookie in HTTPCookieStorage.shared.cookies ?? [] {
+        for cookie in resolverCookies.cookies ?? [] {
             guard !Task.isCancelled else { return }
             await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
         }
@@ -293,7 +307,8 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             return
         }
         if body["event"] == "semantic" {
-            let endpoint = String((body["endpoint"] ?? "api").prefix(160))
+            let route = body["endpoint"] ?? ""
+            let endpoint = ["/api/app/AppDataInfo/", "/api/ipa/plistInfo/", "/api/device/install/query", "/api/device/mdm_download", "/api/device/install"].first { route == $0 || ($0.hasSuffix("/") && route.hasPrefix($0)) } ?? "api"
             if endpoint.contains("/api/app/AppDataInfo/") {
                 appInfoObserved = true
             }
@@ -520,7 +535,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             guard let self else { return }
             await self.copyCookiesForResolver()
             do {
-                let page = try await BoundedFetch.get(url, referer: referer)
+                let page = try await BoundedFetch.get(url, referer: referer, cookies: self.resolverCookies)
                 guard !Task.isCancelled, self.profileToken == token else { return }
                 let analysis = ProfileInspector.analyze(page.data)
                 self.profileKind = analysis.kind
@@ -574,6 +589,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         active?.id == candidate.id || waiting.contains { $0.id == candidate.id }
     }
     func discard(_ candidate: Candidate) {
+        origins[candidate.id] = nil
         waiting.removeAll { $0.id == candidate.id }
         failures.removeAll { $0.id == candidate.id }
         failureReasons[candidate.id] = nil
@@ -582,9 +598,11 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             try? FileManager.default.removeItem(at: saved.file)
         }
     }
-    func start(_ candidate: Candidate) {
+    func start(_ candidate: Candidate, origin: BrowserSession? = nil) {
         guard !containsTask(candidate) else { return }
+        let source = origin?.webView ?? origins[candidate.id] ?? self.webView!
         discard(candidate)
+        origins[candidate.id] = source
         waiting.append(candidate)
         advance()
     }
@@ -600,6 +618,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         guard !downloading, active == nil, !waiting.isEmpty else { return }
         let candidate = waiting.removeFirst()
         active = candidate
+        let webView = origins[candidate.id] ?? self.webView!
         note = ""; downloadName = candidate.name; received = 0; expected = 0; requestedDownload = true
         logDiagnostic("download-start", url: candidate.url, detail: "source=\(candidate.source)")
         downloadToken = UUID(); let token = downloadToken; redirectCount = 0
@@ -682,6 +701,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         if let destination { try? FileManager.default.removeItem(at: destination) }
         destination = nil; currentDownload = nil; progressObserver = nil; downloadName = nil; requestedDownload = false
         downloadToken = UUID()
+        if let active, !failures.contains(where: { $0.id == active.id }) { origins[active.id] = nil }
         active = nil
         advance()
     }

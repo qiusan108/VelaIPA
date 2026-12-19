@@ -11,13 +11,36 @@ enum PackageStorage {
     static func prepare() throws { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
     static func load() -> [SavedPackage] {
         guard let data = try? Data(contentsOf: indexURL), let files = try? JSONDecoder().decode([SavedPackage].self, from: data) else { return [] }
-        return files.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+        var ids = Set<UUID>()
+        var names = Set<String>()
+        return files.filter {
+            $0.filename == $0.url.lastPathComponent && isPackageFile($0.url)
+                && ids.insert($0.id).inserted && names.insert($0.filename).inserted
+        }
     }
     static func save(_ files: [SavedPackage]) throws {
         try prepare()
         try JSONEncoder().encode(files).write(to: indexURL, options: .atomic)
     }
-    static func inspectAndStore(_ input: URL) throws -> SavedPackage {
+    static func isPackageFile(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "ipa",
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink == false
+    }
+    static func recover(excluding known: Set<String>) throws -> ([SavedPackage], Int) {
+        try prepare()
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        var recovered: [SavedPackage] = []
+        var skipped = 0
+        for url in files where !known.contains(url.lastPathComponent) && isPackageFile(url) {
+            do {
+                let item = try inspectAndStore(url, existing: true)
+                recovered.append(item)
+            } catch { skipped += 1 }
+        }
+        return (recovered, skipped)
+    }
+    static func inspectAndStore(_ input: URL, existing: Bool = false) throws -> SavedPackage {
         var pointer: UnsafeMutablePointer<UInt8>?
         var count = 0
         var root: UnsafeMutablePointer<CChar>?
@@ -51,10 +74,10 @@ enum PackageStorage {
         let hash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         let id = UUID()
         let safeName = name.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_ ")).inverted).joined(separator: "_")
-        let filename = String(safeName.prefix(60)) + "-" + String(id.uuidString.prefix(8)) + ".ipa"
+        let filename = existing ? input.lastPathComponent : String(safeName.prefix(60)) + "-" + String(id.uuidString.prefix(8)) + ".ipa"
         try prepare()
         let destination = directory.appendingPathComponent(filename)
-        try FileManager.default.moveItem(at: input, to: destination)
+        if !existing { try FileManager.default.moveItem(at: input, to: destination) }
         let prefix = String(cString: root) + "/"
         func exists(_ name: String) -> Bool {
             destination.path.withCString { path in (prefix + name).withCString { vela_has_entry(path, $0) } } == 1

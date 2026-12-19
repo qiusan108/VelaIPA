@@ -46,23 +46,23 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     private var packageTotalBytes: Int64?
     private static let limit = 2 * 1024 * 1024
 
-    static func get(_ url: URL, referer: URL?) async throws -> FetchedPage {
-        try await run(url, referer: referer, forcePackageProbe: false)
+    static func get(_ url: URL, referer: URL?, cookies: HTTPCookieStorage? = nil) async throws -> FetchedPage {
+        try await run(url, referer: referer, cookies: cookies, forcePackageProbe: false)
     }
 
-    static func probePackage(_ url: URL, referer: URL?) async throws -> Int64? {
+    static func probePackage(_ url: URL, referer: URL?, cookies: HTTPCookieStorage? = nil) async throws -> Int64? {
         let page: FetchedPage
         do {
-            page = try await run(url, referer: referer, forcePackageProbe: true, ranged: true)
+            page = try await run(url, referer: referer, cookies: cookies, forcePackageProbe: true, ranged: true)
         } catch ProbeFailure.retryWithoutRange {
             try Task.checkCancellation()
-            page = try await run(url, referer: referer, forcePackageProbe: true)
+            page = try await run(url, referer: referer, cookies: cookies, forcePackageProbe: true)
         }
         guard page.isPackage else { throw VelaError.message("候选地址没有返回 IPA 文件") }
         return page.totalBytes
     }
 
-    private static func run(_ url: URL, referer: URL?, forcePackageProbe: Bool, ranged: Bool = false) async throws -> FetchedPage {
+    private static func run(_ url: URL, referer: URL?, cookies: HTTPCookieStorage?, forcePackageProbe: Bool, ranged: Bool = false) async throws -> FetchedPage {
         let cancellation = FetchCancellation()
         return try await withTaskCancellationHandler(operation: {
           try Task.checkCancellation()
@@ -72,7 +72,7 @@ final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             fetch.packageHint = forcePackageProbe
             fetch.ranged = ranged
             let config = URLSessionConfiguration.ephemeral
-            config.httpCookieStorage = .shared
+            if let cookies { config.httpCookieStorage = cookies }
             config.timeoutIntervalForRequest = 20
             config.timeoutIntervalForResource = 40
             config.requestCachePolicy = .reloadIgnoringLocalCacheData

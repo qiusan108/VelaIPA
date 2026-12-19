@@ -45,14 +45,14 @@ jobs:
           cp -R build/device/Build/Products/Release-iphoneos/VelaIPA.app build/export/Payload/
           test -x build/export/Payload/VelaIPA.app/PlugIns/VelaShare.appex/VelaShare
           cd build/export
-          /usr/bin/zip -qry VelaIPA-v0.3.0-unsigned.ipa Payload
-          shasum -a 256 VelaIPA-v0.3.0-unsigned.ipa > SHA256.txt
+          /usr/bin/zip -qry VelaIPA-v0.4.0-unsigned.ipa Payload
+          shasum -a 256 VelaIPA-v0.4.0-unsigned.ipa > SHA256.txt
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: VelaIPA-v0.3.0-unsigned
+          name: VelaIPA-v0.4.0-unsigned
           path: |
-            build/export/VelaIPA-v0.3.0-unsigned.ipa
+            build/export/VelaIPA-v0.4.0-unsigned.ipa
             build/export/SHA256.txt
           if-no-files-found: error
       - name: Upload build diagnostics

@@ -12,12 +12,12 @@ final class AppModel: ObservableObject {
     @Published var input = ""
     @Published var candidates: [Candidate] = []
     @Published var testFlightInvite: TestFlightInvite?
-    @Published var packages: [SavedPackage] = PackageStorage.load()
+    @Published var packages: [SavedPackage] = []
     @Published var status = "粘贴分发页或安装链接，开始识别"
     @Published var busy = false
     @Published var showBrowser = false
     @Published var selectedTab = 0
-    let browser = BrowserSession()
+    let browser: BrowserSession
     private let parser = LinkParser()
     private let fetch: (URL, URL?) async throws -> FetchedPage
     private let probePackage: (URL, URL?) async throws -> Int64?
@@ -34,16 +34,19 @@ final class AppModel: ObservableObject {
     private var pending: [PendingLink] = []
     private var pendingIDs = Set<String>()
 
-    init(fetch: @escaping (URL, URL?) async throws -> FetchedPage = { url, referer in
-        try await BoundedFetch.get(url, referer: referer)
-    }, probePackage: @escaping (URL, URL?) async throws -> Int64? = { url, referer in
-        try await BoundedFetch.probePackage(url, referer: referer)
-    }, importCookies: @escaping (BrowserSession) async -> Void = { await $0.copyCookiesForResolver() },
-       exportCookies: @escaping (BrowserSession) async -> Void = { await $0.copyResolverCookiesToBrowser() }) {
-        self.fetch = fetch
-        self.probePackage = probePackage
+    init(fetch: ((URL, URL?) async throws -> FetchedPage)? = nil,
+         probePackage: ((URL, URL?) async throws -> Int64?)? = nil,
+         importCookies: @escaping (BrowserSession) async -> Void = { await $0.copyCookiesForResolver() },
+         exportCookies: @escaping (BrowserSession) async -> Void = { await $0.copyResolverCookiesToBrowser() },
+         isolated: Bool = false) {
+        let browser = BrowserSession(isolated: isolated)
+        self.browser = browser
+        let jar = browser.resolverCookies
+        self.fetch = fetch ?? { try await BoundedFetch.get($0, referer: $1, cookies: jar) }
+        self.probePackage = probePackage ?? { try await BoundedFetch.probePackage($0, referer: $1, cookies: jar) }
         self.importCookies = importCookies
         self.exportCookies = exportCookies
+        if !isolated { packages = PackageStorage.load() }
         browser.onLink = { [weak self] url, source, referer in self?.receive(url, source: source, referer: referer) }
         browser.onRescan = { [weak self] in self?.rescanPage() }
         browser.onPackage = { [weak self] package in
@@ -52,6 +55,27 @@ final class AppModel: ObservableObject {
     }
     @Published var libraryMessage = ""
     @Published var importing = false
+    @Published private(set) var repairing = false
+    func repairLibrary() {
+        guard !repairing else { return }
+        repairing = true
+        libraryMessage = "正在检查资料库中的 IPA…"
+        let known = Set(packages.map(\.filename))
+        Task {
+            defer { repairing = false }
+            do {
+                let (found, skipped) = try await Task.detached(priority: .utility) {
+                    try PackageStorage.recover(excluding: known)
+                }.value
+                let current = Set(packages.map(\.filename))
+                let additions = found.filter { !current.contains($0.filename) && PackageStorage.isPackageFile($0.url) }
+                let merged = packages + additions
+                try PackageStorage.save(merged)
+                packages = merged
+                libraryMessage = "恢复 \(additions.count) 个安装包，跳过 \(skipped) 个无效文件"
+            } catch { libraryMessage = "恢复失败：" + error.localizedDescription }
+        }
+    }
     func archive(_ package: SavedPackage) {
         if let existing = packages.first(where: { $0.sha256 == package.sha256 && FileManager.default.fileExists(atPath: $0.url.path) }) {
             if existing.url != package.url { try? FileManager.default.removeItem(at: package.url) }
@@ -165,6 +189,9 @@ final class AppModel: ObservableObject {
         browser.pendingCount = pending.count + (worker == nil ? 0 : 1)
         guard worker == nil else { return }
         browser.resolutionFailed = false
+        verifiedSizes.removeAll()
+        browser.manifestCount = 0
+        browser.probeCount = 0
         browser.resolutionStage = "正在准备识别"
         busy = true
         let token = generation
@@ -191,6 +218,7 @@ final class AppModel: ObservableObject {
             }
             guard token == generation else { return }
             browser.logDiagnostic("resolver-finished", url: nil, detail: "results=\(candidates.count) errors=\(lastError != nil)")
+            verifiedSizes.removeAll()
             worker = nil; busy = false; browser.pendingCount = 0
             if let invite = testFlightInvite {
                 status = "TestFlight · \(invite.displayName) · \(invite.state.label)"
@@ -215,6 +243,19 @@ final class AppModel: ObservableObject {
             }
         }
         return error.localizedDescription
+    }
+    private var verifiedSizes: [[String]: Int64] = [:]
+    private func verify(_ url: URL, _ referer: URL?) async throws -> Int64? {
+        let key = [url.absoluteString, referer?.absoluteString ?? ""]
+        if let cached = verifiedSizes[key] {
+            browser.logDiagnostic("probe-reused", url: nil)
+            return cached < 0 ? nil : cached
+        }
+        browser.probeCount += 1
+        let size = try await probePackage(url, referer)
+        try Task.checkCancellation()
+        verifiedSizes[key] = size ?? -1
+        return size
     }
     private func resolve(_ original: URL, source: String, referer: URL?, depth: Int, token: UUID, budget: ResolutionBudget) async throws {
         try Task.checkCancellation()
@@ -244,7 +285,7 @@ final class AppModel: ObservableObject {
         browser.resolutionStage = url.pathExtension.lowercased() == "ipa" ? "正在检查 IPA 文件头" : "正在读取网页或安装清单"
         browser.logDiagnostic("resolver-target", url: nil, detail: "depth=\(depth) doubleSlash=\(url.path.hasPrefix("//")) directIPA=\(url.pathExtension.lowercased() == "ipa")")
         if url.pathExtension.lowercased() == "ipa" {
-            let bytes = try await probePackage(url, referer)
+            let bytes = try await verify(url, referer)
             add(Candidate(url: url, source: source, referer: referer, verifiedBytes: bytes), token: token)
             return
         }
@@ -266,13 +307,14 @@ final class AppModel: ObservableObject {
         let packages = parser.manifest(page.data, base: page.url, source: "安装清单", referer: referer ?? page.url)
         browser.logDiagnostic("resolver-document", url: nil, detail: "bytes=\(page.data.count) packages=\(packages.count)")
         if !packages.isEmpty {
+            browser.manifestCount += 1
             browser.resolutionStage = "已解析清单，正在检查安装包"
             var verified = 0
             var lastPackageError: Error?
             for package in packages {
                 do {
                     try Task.checkCancellation()
-                    let bytes = try await probePackage(package.url, package.referer)
+                    let bytes = try await verify(package.url, package.referer)
                     guard token == generation, !Task.isCancelled else { return }
                     browser.logDiagnostic("manifest-probe-ok", url: nil, detail: "bytes=\(bytes ?? -1)")
                     var candidate = package

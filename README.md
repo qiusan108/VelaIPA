@@ -7,11 +7,17 @@
 
 VelaIPA 是一个面向 iPhone / iPad 的原生 SwiftUI 工具，用来从用户提供的网页分发流程中识别 OTA 清单、IPA 下载入口和 TestFlight 公开邀请，并在本地检查、保存与导出安装包。
 
-当前版本：**0.3.0** · 最低系统：**iOS 17** · 无第三方运行时依赖。
+当前版本：**0.4.0** · 最低系统：**iOS 17** · 无第三方运行时依赖。
 
 **English:** VelaIPA is a native SwiftUI utility for inspecting web-delivered iOS distribution flows. It detects OTA manifests, direct IPA links, `itms-services` URLs and public TestFlight invitations, then validates and exports packages locally on the device.
 
 > VelaIPA 不是签名、重签名或破解工具。它只能读取网站已经交付给当前网页会话的入口，不能绕过付费、设备登记、服务器签名、DRM 或 TestFlight 的分发边界。
+
+## 0.4.0 · 26
+
+- 浏览器新增标签使用独立临时会话，前台下载保留来源标签的 WebKit 上下文。解析仅在当前批次复用同地址、同来源的成功探测结果。
+- 资料库支持列表和网格。点右上角「…」→「恢复未收录的 IPA」可重新检查 Packages 下缺失索引的文件，不移动或删除原件。
+- 公开直链后台下载检查响应长度，暂时性故障最多重试两次，由系统在至少 5 秒、30 秒后调度。
 
 ## 0.3.0
 
@@ -30,8 +36,8 @@ VelaIPA 是一个面向 iPhone / iPad 的原生 SwiftUI 工具，用来从用户
 
 ## 下载
 
-- 在 [GitHub Actions](https://github.com/qiusan108/VelaIPA/actions/workflows/build-ios.yml) 选择对应版本的成功构建，在 Artifacts 下载并解压得到 `VelaIPA-v0.3.0-unsigned.ipa`。
-- 当前 IPA 的 SHA-256：`ef77b7b505ce0640a355d7674135469f475994f4a8ec9d3124d510a6ee63f022`。
+- 在 [GitHub Actions](https://github.com/qiusan108/VelaIPA/actions/workflows/build-ios.yml) 选择对应版本的成功构建，在 Artifacts 下载并解压得到 `VelaIPA-v0.4.0-unsigned.ipa`。
+- SHA-256 见同一构建产物中的 SHA256.txt。
 - Release 中提供的是**无签名构建**，不能直接安装；需要使用者拥有合法可用的签名方式。
 - 希望自行检查或修改时，请直接从源码构建。
 
@@ -94,7 +100,7 @@ xcodebuild build \
 
 ### GitHub Actions
 
-仓库内的 `Build VelaIPA` 工作流会执行测试、模拟器构建和 iPhoneOS Release 构建，并生成 `VelaIPA-v0.3.0-unsigned.ipa`。
+仓库内的 `Build VelaIPA` 工作流会执行测试、模拟器构建和 iPhoneOS Release 构建，并生成 `VelaIPA-v0.4.0-unsigned.ipa`。
 
 `unsigned` 表示 IPA 未签名，不能直接视为 TestFlight 或 App Store 安装包，仍需使用者拥有合法可用的签名方式。
 
