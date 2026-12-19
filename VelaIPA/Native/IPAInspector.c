@@ -55,7 +55,7 @@ invalid:
     free(list);return fail(e,en,"Invalid or unsupported ZIP directory");
 }
 static void freeentries(Entry *entries,size_t n){for(size_t i=0;i<n;i++)free(entries[i].name);free(entries);}
-int vela_read_ipa(const char *path,unsigned char **plist,size_t *length,char **bundle_root,char *error,size_t en){
+static int read_member(const char *wanted,const char *path,unsigned char **plist,size_t *length,char **bundle_root,char *error,size_t en){
     *plist=NULL;*length=0;*bundle_root=NULL;
     FILE *f=fopen(path,"rb");if(!f)return fail(error,en,"Cannot open downloaded file");
     Entry *entries=NULL;size_t n=0;uint64_t cd=0;int ok=0;unsigned char *packed=NULL,*out=NULL;
@@ -63,6 +63,10 @@ int vela_read_ipa(const char *path,unsigned char **plist,size_t *length,char **b
     Entry *main=NULL;
     for(size_t i=0;i<n;i++){
         char *name=entries[i].name;
+        if(wanted){
+            if(!strcmp(name,wanted)){ if(main)goto done; main=&entries[i]; }
+            continue;
+        }
         if(strncmp(name,"Payload/",8))continue;
         char *slash=strchr(name+8,'/');
         if(!slash||slash-name<12||strncmp(slash-4,".app",4)||strcmp(slash,"/Info.plist"))continue;
@@ -88,6 +92,7 @@ int vela_read_ipa(const char *path,unsigned char **plist,size_t *length,char **b
         inflateEnd(&s);if(!valid){fail(error,en,"Invalid compressed Info.plist");goto done;}
     }else{fail(error,en,"Unsupported ZIP compression");goto done;}
     if((uint32_t)crc32(0,out,main->size)!=main->crc){fail(error,en,"Info.plist checksum mismatch");goto done;}
+    if(wanted){*plist=out;*length=main->size;out=NULL;ok=1;goto done;}
     size_t rootlen=strlen(main->name)-strlen("/Info.plist");
     *bundle_root=calloc(rootlen+1,1);if(!*bundle_root){fail(error,en,"Out of memory");goto done;}
     memcpy(*bundle_root,main->name,rootlen);*plist=out;*length=main->size;out=NULL;ok=1;
@@ -103,3 +108,11 @@ int vela_has_entry(const char *path,const char *name){
 }
 void vela_free(void *value){free(value);}
 
+
+int vela_read_ipa(const char *path,unsigned char **plist,size_t *length,char **root,char *error,size_t en){
+    return read_member(NULL,path,plist,length,root,error,en);
+}
+int vela_icon(const char *path,const char *name,unsigned char **data,size_t *length){
+    char *unused=NULL;char error[128];
+    return read_member(name,path,data,length,&unused,error,sizeof(error));
+}

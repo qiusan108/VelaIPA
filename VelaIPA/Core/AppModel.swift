@@ -47,10 +47,45 @@ final class AppModel: ObservableObject {
         browser.onLink = { [weak self] url, source, referer in self?.receive(url, source: source, referer: referer) }
         browser.onRescan = { [weak self] in self?.rescanPage() }
         browser.onPackage = { [weak self] package in
-            guard let self else { return }
-            self.packages.insert(package, at: 0)
-            do { try PackageStorage.save(self.packages) }
-            catch { self.browser.note = "文件已保存，但列表记录写入失败：\(error.localizedDescription)" }
+            self?.archive(package)
+        }
+    }
+    @Published var libraryMessage = ""
+    @Published var importing = false
+    func archive(_ package: SavedPackage) {
+        if let existing = packages.first(where: { $0.sha256 == package.sha256 && FileManager.default.fileExists(atPath: $0.url.path) }) {
+            if existing.url != package.url { try? FileManager.default.removeItem(at: package.url) }
+            libraryMessage = "已有相同文件：" + existing.name
+            browser.note = libraryMessage
+            return
+        }
+        packages.insert(package, at: 0)
+        do {
+            try PackageStorage.save(packages)
+            libraryMessage = "已保存：" + package.name
+        } catch {
+            libraryMessage = "文件已保存，但索引写入失败"
+            browser.note = libraryMessage
+        }
+    }
+    func bringIn(_ input: URL) {
+        guard input.pathExtension.lowercased() == "ipa" else { libraryMessage = "请选择 .ipa 文件"; return }
+        guard !importing else { return }
+        importing = true
+        libraryMessage = "正在检查安装包…"
+        Task {
+            defer { importing = false }
+            do {
+                let package = try await Task.detached(priority: .utility) {
+                    let granted = input.startAccessingSecurityScopedResource()
+                    defer { if granted { input.stopAccessingSecurityScopedResource() } }
+                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    defer { try? FileManager.default.removeItem(at: copy) }
+                    try FileManager.default.copyItem(at: input, to: copy)
+                    return try PackageStorage.inspectAndStore(copy)
+                }.value
+                archive(package)
+            } catch { libraryMessage = error.localizedDescription }
         }
     }
     private func reset(clearResults: Bool) {

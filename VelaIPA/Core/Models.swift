@@ -126,6 +126,10 @@ struct SavedPackage: Identifiable, Codable {
     let bytes: Int64
     let sha256: String
     let date: Date
+    var signedResources: Bool? = nil
+    var hasProfile: Bool? = nil
+    var minimumOS: String? = nil
+    var iconData: Data? = nil
     var url: URL { PackageStorage.directory.appendingPathComponent(filename) }
 }
 

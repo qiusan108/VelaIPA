@@ -381,6 +381,16 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(model.browser.resolutionFailed)
         XCTAssertTrue(model.candidates.isEmpty)
     }
+    func testTransferRecordRestoresPausedState() throws {
+        var job = TransferRecord(url: URL(string: "https://files.test/demo.ipa?q=1")!, name: "Demo")
+        job.taskID = 42
+        job.paused = true
+        let restored = try JSONDecoder().decode(TransferRecord.self, from: JSONEncoder().encode(job))
+        XCTAssertEqual(restored.id, job.id)
+        XCTAssertEqual(restored.taskID, 42)
+        XCTAssertTrue(restored.paused)
+        XCTAssertEqual(restored.url, job.url)
+    }
     @MainActor func testDownloadQueueKeepsOrderAndRejectsDuplicates() {
         let session = BrowserSession()
         session.downloadName = "busy"

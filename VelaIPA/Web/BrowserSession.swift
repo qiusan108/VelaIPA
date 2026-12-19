@@ -117,7 +117,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             let scalars = decoded.unicodeScalars.filter { sensitive.contains($0) }
             let hasLetter = scalars.contains { CharacterSet.letters.contains($0) }
             let hasNumber = scalars.contains { CharacterSet.decimalDigits.contains($0) }
-            if decoded.count >= 24 && hasLetter && hasNumber { return "%3Credacted%3E" }
+            if decoded.count >= 12 && hasLetter && hasNumber { return "%3Credacted%3E" }
             return String(raw)
         }.joined(separator: "/")
         parts.percentEncodedPath = path

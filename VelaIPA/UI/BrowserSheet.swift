@@ -11,6 +11,7 @@ struct BrowserView: UIViewRepresentable {
 struct BrowserSheet: View {
     @ObservedObject var session: BrowserSession
     @ObservedObject var model: AppModel
+    @ObservedObject var root: AppModel
     @State private var showResults = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -73,7 +74,7 @@ struct BrowserSheet: View {
                 NavigationStack {
                     ScrollView {
                         LazyVStack(spacing: 14) {
-                            if session.downloading { DownloadPanel(session: session) }
+                            if root.browser.downloading { DownloadPanel(session: root.browser) }
                             if session.resultCount == 0 {
                                 StatusBanner(text: session.pendingCount > 0 ? session.resolutionStage :
                                     (session.note.isEmpty ? "尚未发现安装入口，请返回网页点击下载按钮。" : session.note),
@@ -81,19 +82,19 @@ struct BrowserSheet: View {
                             }
                             if let invite = model.testFlightInvite { TestFlightCard(invite: invite) }
                             ForEach(model.candidates) { candidate in
-                                CandidateCard(candidate: candidate, session: session)
+                                CandidateCard(candidate: candidate, session: root.browser)
                             }
-                            if !session.failures.isEmpty || session.downloading {
+                            if session.resultCount > 0 || !root.browser.failures.isEmpty || root.browser.downloading {
                                 Button("查看下载任务") {
-                                    model.selectedTab = 2
+                                    root.selectedTab = 2
                                     showResults = false
-                                    model.showBrowser = false
+                                    dismiss()
                                 }.buttonStyle(.bordered)
-                            } else if !model.packages.isEmpty {
+                            } else if !root.packages.isEmpty {
                                 Button("查看安装包") {
-                                    model.selectedTab = 1
+                                    root.selectedTab = 1
                                     showResults = false
-                                    model.showBrowser = false
+                                    dismiss()
                                 }
                             }
                         }.padding()

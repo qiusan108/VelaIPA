@@ -1,3 +1,5 @@
+import ImageIO
+import UIKit
 import Foundation
 import CryptoKit
 
@@ -53,8 +55,34 @@ enum PackageStorage {
         try prepare()
         let destination = directory.appendingPathComponent(filename)
         try FileManager.default.moveItem(at: input, to: destination)
-        return SavedPackage(id: id, filename: filename, name: name, bundleID: bundle,
+        let prefix = String(cString: root) + "/"
+        func exists(_ name: String) -> Bool {
+            destination.path.withCString { path in (prefix + name).withCString { vela_has_entry(path, $0) } } == 1
+        }
+        var saved = SavedPackage(id: id, filename: filename, name: name, bundleID: bundle,
                             version: version, bytes: total, sha256: hash, date: Date())
+        saved.signedResources = exists("_CodeSignature/CodeResources")
+        saved.hasProfile = exists("embedded.mobileprovision")
+        saved.minimumOS = info["MinimumOSVersion"] as? String
+        let icons = info["CFBundleIcons"] as? [String: Any]
+        let primary = icons?["CFBundlePrimaryIcon"] as? [String: Any]
+        let names = (primary?["CFBundleIconFiles"] as? [String]) ?? (info["CFBundleIconFiles"] as? [String]) ?? ["AppIcon60x60", "Icon"]
+        outer: for base in names.suffix(2).reversed() where !base.contains("/") && base.utf8.count < 128 {
+            for suffix in ["@3x.png", "@2x.png", ".png"] {
+                var buf: UnsafeMutablePointer<UInt8>?
+                var n = 0
+                let path = prefix + (base as NSString).deletingPathExtension + suffix
+                guard destination.path.withCString({ file in path.withCString { vela_icon(file, $0, &buf, &n) } }) == 1, let buf else { continue }
+                defer { vela_free(buf) }
+                let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 120]
+                if let source = CGImageSourceCreateWithData(Data(bytes: buf, count: n) as CFData, nil),
+                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    saved.iconData = UIImage(cgImage: image).pngData()
+                    break outer
+                }
+            }
+        }
+        return saved
     }
 }
 
